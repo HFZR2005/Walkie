@@ -2,9 +2,24 @@ import AVFoundation
 import AudioProcessingCpp
 import Foundation
 
-public enum WalkieError: Error {
+public enum WalkieError: Error, CustomStringConvertible {
     case invalidInputFormat
     case converterFailed
+    case remoteUnavailable(host: String, port: String)
+    case listenUnavailable(port: String)
+
+    public var description: String {
+        switch self {
+        case .invalidInputFormat:
+            return "The microphone's audio format isn't usable."
+        case .converterFailed:
+            return "Couldn't set up audio conversion."
+        case .remoteUnavailable(let host, let port):
+            return "Couldn't set up a connection to \(host):\(port). Check the address and port."
+        case .listenUnavailable(let port):
+            return "Couldn't listen on port \(port). It may be invalid or already in use."
+        }
+    }
 }
 
 /// Mic → AEC → UDP send, and UDP recv → pback → speaker → tap → far-end.
@@ -30,7 +45,15 @@ public final class WalkieSession: @unchecked Sendable {
 
     public func start() throws {
         stop()
+        do {
+            try startSession()
+        } catch {
+            stop()  // release anything opened before the failure, such as the port
+            throw error
+        }
+    }
 
+    private func startSession() throws {
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
         try session.setCategory(
@@ -62,11 +85,12 @@ public final class WalkieSession: @unchecked Sendable {
 
         audioBridge = AudioBridge()
         let remote = Endpoint(remoteHost, remotePort)
-        var network = Network(&audioBridge, listenPort, remote)
+        var network = Network(audioBridge, listenPort, remote)
         self.network = network
+        // Open the sockets before starting any audio, so errors appear first.
+        try check(network.open())
 
         let playerNode = AVAudioPlayerNode()
-        let frameSamples = Int(kSamplesPerFrame)
 
         let micSinkNode = AVAudioSinkNode {
             [audioBridge = self.audioBridge] _, frameCount, audioBufferList -> OSStatus in
@@ -86,28 +110,6 @@ public final class WalkieSession: @unchecked Sendable {
         engine.connect(inputNode, to: micSinkNode, format: inputFormat)
         engine.attach(playerNode)
         engine.connect(playerNode, to: engine.mainMixerNode, format: desiredFormat)
-
-        func makePlaybackBuffer() -> AVAudioPCMBuffer? {
-            guard
-                let buffer = AVAudioPCMBuffer(
-                    pcmFormat: desiredFormat,
-                    frameCapacity: AVAudioFrameCount(frameSamples)
-                )
-            else {
-                return nil
-            }
-            buffer.frameLength = AVAudioFrameCount(frameSamples)
-            guard let data = buffer.floatChannelData?[0] else { return nil }
-            for i in 0..<frameSamples {
-                var sample: Int16 = 0
-                if self.audioBridge.popPlayback(&sample) {
-                    data[i] = Float(sample) / 32767.0
-                } else {
-                    data[i] = 0
-                }
-            }
-            return buffer
-        }
 
         engine.prepare()
         try engine.start()
@@ -129,12 +131,12 @@ public final class WalkieSession: @unchecked Sendable {
             }
         }
 
-        network.start()
+        try check(network.start())
         audioBridge.start()
         playerNode.play()
 
         for _ in 0..<3 {
-            if let buffer = makePlaybackBuffer() {
+            if let buffer = makePlaybackBuffer(format: desiredFormat) {
                 playerNode.scheduleBuffer(buffer)
             }
         }
@@ -148,9 +150,46 @@ public final class WalkieSession: @unchecked Sendable {
         }
         playbackTimer = Timer.scheduledTimer(withTimeInterval: 0.010, repeats: true) { [weak self] _ in
             guard let self, let playerNode = self.playerNode else { return }
-            if let buffer = makePlaybackBuffer() {
+            if let buffer = self.makePlaybackBuffer(format: desiredFormat) {
                 playerNode.scheduleBuffer(buffer)
             }
+        }
+    }
+
+    // A method, not a function inside startSession(): a nested one would hold a
+    // strong reference to self, so the timer would keep the session alive even
+    // though its closure uses [weak self].
+    private func makePlaybackBuffer(format: AVAudioFormat) -> AVAudioPCMBuffer? {
+        let frameSamples = Int(kSamplesPerFrame)
+        guard
+            let buffer = AVAudioPCMBuffer(
+                pcmFormat: format,
+                frameCapacity: AVAudioFrameCount(frameSamples)
+            )
+        else {
+            return nil
+        }
+        buffer.frameLength = AVAudioFrameCount(frameSamples)
+        guard let data = buffer.floatChannelData?[0] else { return nil }
+        for i in 0..<frameSamples {
+            var sample: Int16 = 0
+            if audioBridge.popPlayback(&sample) {
+                data[i] = Float(sample) / 32767.0
+            } else {
+                data[i] = 0
+            }
+        }
+        return buffer
+    }
+
+    private func check(_ status: NetworkStatus) throws {
+        switch status {
+        case .ok:
+            return
+        case .remoteUnavailable:
+            throw WalkieError.remoteUnavailable(host: remoteHost, port: remotePort)
+        default:
+            throw WalkieError.listenUnavailable(port: listenPort)
         }
     }
 

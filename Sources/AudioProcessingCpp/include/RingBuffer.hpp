@@ -46,9 +46,9 @@ public:
   }
 
 private:
-  alignas(64) atomic<size_t> head = 0;
-  alignas(64) atomic<size_t> tail = 0;
-  array<T, N> buffer;
+  alignas(128) atomic<size_t> head = 0;
+  alignas(128) atomic<size_t> tail = 0;
+  alignas(128) array<T, N> buffer;
 };
 
 #endif

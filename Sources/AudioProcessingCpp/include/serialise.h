@@ -6,7 +6,8 @@
 using std::array;
 
 struct __attribute__((packed)) AudioPacket {
-  int sequence_number;
+  uint32_t session_id;      // random per Sender, so a restart is recognisable
+  uint32_t sequence_number; // counts up from 0 within a session
   array<int16_t, 160> payload;
 };
 

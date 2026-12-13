@@ -4,10 +4,46 @@
 #include "include/dr_wav.h"
 #include "include/processAudio.hpp"
 #include "modules/audio_processing/include/audio_processing.h"
+#include <atomic>
+#include <chrono>
 #include <memory>
 #include <thread>
 
 using namespace webrtc;
+
+namespace {
+
+// A ring plus a count of the samples that did not fit.
+struct SampleQueue {
+  RingBuffer<int16_t, 16384> ring;
+  std::atomic<uint64_t> dropped{0};
+
+  int push(const int16_t *samples, int count) {
+    if (!samples || count <= 0) {
+      return 0;
+    }
+    int accepted = 0;
+    // Stop at the first failure. If we kept trying, the consumer could free a
+    // slot partway through and we would leave several gaps instead of one.
+    while (accepted < count && ring.push(samples[accepted])) {
+      accepted++;
+    }
+    if (accepted < count) {
+      // Only a counter: it does not protect any other data.
+      dropped.fetch_add(static_cast<uint64_t>(count - accepted),
+                        std::memory_order_relaxed);
+    }
+    return accepted;
+  }
+
+  bool pop(int16_t &out) { return ring.pop(out); }
+  size_t size() { return ring.size(); }
+  uint64_t droppedCount() const {
+    return dropped.load(std::memory_order_relaxed);
+  }
+};
+
+} // namespace
 
 class AudioBridge::Impl {
 
@@ -20,20 +56,16 @@ public:
 
   StreamConfig streamConfig;
 
-  RingBuffer<int16_t, 16384> nearEndBuffer; // Mic -> nearEnd -> AEC3
-  RingBuffer<int16_t, 16384> farEndBuffer;  // Mixer tap -> farEnd -> AEC3
-  RingBuffer<int16_t, 16384> outputBuffer;  // AEC3 -> output -> Sender
-  RingBuffer<int16_t, 16384> pbackBuffer;   // Receiver -> pback -> speaker
+  SampleQueue nearEndBuffer; // Mic -> nearEnd -> AEC3
+  SampleQueue farEndBuffer;  // Mixer tap -> farEnd -> AEC3
+  SampleQueue outputBuffer;  // AEC3 -> output -> Sender
+  SampleQueue pbackBuffer;   // Receiver -> pback -> speaker
 
   std::atomic<bool> running{false};
   std::atomic<bool> passthrough{false};
   std::thread worker;
 
-  ~Impl() {
-    if (worker.joinable()) {
-      worker.join();
-    }
-  }
+  ~Impl() { stop(); }
 
   int processAvailableFrames() {
     int frames = 0;
@@ -55,9 +87,7 @@ public:
                       streamConfig);
       }
 
-      for (size_t i = 0; i < kSamplesPerFrame; i++) {
-        outputBuffer.push(outputArray[i]);
-      }
+      outputBuffer.push(outputArray.data(), kSamplesPerFrame);
       frames++;
     }
     return frames;
@@ -72,14 +102,16 @@ public:
   }
 
   void start() {
-    running.store(true, std::memory_order_release);
+    if (running.exchange(true, std::memory_order_acq_rel)) {
+      return; // already running
+    }
     worker = std::thread(&Impl::processingLoop, this);
   }
   void stop() {
     running.store(false, std::memory_order_release);
     if (worker.joinable()) {
       worker.join();
-    };
+    }
   }
 };
 
@@ -133,34 +165,32 @@ int AudioBridge::queuedPlayback() {
   return static_cast<int>(impl->pbackBuffer.size());
 }
 
-bool AudioBridge::pushNearEnd(const int16_t *sample, int sampleCount) {
-  if (!sample || sampleCount <= 0) {
-    return false;
-  }
-  for (int i = 0; i < sampleCount; i++) {
-    impl->nearEndBuffer.push(sample[i]);
-  }
-  return true;
+uint64_t AudioBridge::droppedNearEnd() const {
+  return impl->nearEndBuffer.droppedCount();
 }
 
-bool AudioBridge::pushFarEnd(const int16_t *sample, int sampleCount) {
-  if (!sample || sampleCount <= 0) {
-    return false;
-  }
-  for (int i = 0; i < sampleCount; i++) {
-    impl->farEndBuffer.push(sample[i]);
-  }
-  return true;
+uint64_t AudioBridge::droppedFarEnd() const {
+  return impl->farEndBuffer.droppedCount();
 }
 
-bool AudioBridge::pushPlayback(const int16_t *sample, int sampleCount) {
-  if (!sample || sampleCount <= 0) {
-    return false;
-  }
-  for (int i = 0; i < sampleCount; i++) {
-    impl->pbackBuffer.push(sample[i]);
-  }
-  return true;
+uint64_t AudioBridge::droppedOutput() const {
+  return impl->outputBuffer.droppedCount();
+}
+
+uint64_t AudioBridge::droppedPlayback() const {
+  return impl->pbackBuffer.droppedCount();
+}
+
+int AudioBridge::pushNearEnd(const int16_t *sample, int sampleCount) {
+  return impl->nearEndBuffer.push(sample, sampleCount);
+}
+
+int AudioBridge::pushFarEnd(const int16_t *sample, int sampleCount) {
+  return impl->farEndBuffer.push(sample, sampleCount);
+}
+
+int AudioBridge::pushPlayback(const int16_t *sample, int sampleCount) {
+  return impl->pbackBuffer.push(sample, sampleCount);
 }
 
 bool AudioBridge::popOutput(int16_t &out) {
