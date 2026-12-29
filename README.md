@@ -19,13 +19,37 @@ AEC3 runs only when **near and far both have a full frame** (lockstep). Playback
 
 Far-end is the **mixer tap**, not the receive queue. Recv goes to the speaker first; the tap is what actually played.
 
+Threads, and how each one knows there is work:
+
+| Thread | Does | Wakes |
+|---|---|---|
+| Mic callback (CoreAudio, real-time) | pushes `nearEnd`, rings the worker's doorbell | when the sound card has audio |
+| Mixer tap (AVAudioEngine) | pushes `farEnd`, rings the doorbell | when audio has played |
+| Worker (C++, real-time) | pops `nearEnd` + `farEnd`, runs WebRTC, pushes `output` | on the doorbell (a semaphore), 20 ms safety net |
+| Send `Timer` (Swift, main thread) | pops `output`, sends UDP | polls every 1 ms |
+| Receiver (C++) | receives UDP, pushes `pback` | when a packet arrives (`recvfrom`) |
+| Playback `Timer` (Swift) | pops 160 samples from `pback` for the player | every 10 ms |
+
+## Design decisions
+
+Each one is explained, with measurements, in DISCOVERIES.md.
+
+- **UDP, not TCP.** Late audio is useless, and TCP would hold back everything behind a lost packet. Sequence numbers and a per-sender session ID reject duplicates and late packets (entry 5).
+- **Lock-free single-producer, single-consumer queues.** The mic callback runs on a real-time thread that must never wait for a lock. Only the consumer may move a queue's read index.
+- **The worker is event-driven, with a semaphore, not a condition variable.** A condition variable needs a mutex, which the real-time mic callback must not take. A semaphore counts its rings, so none are lost (entry 10).
+- **The worker is a real-time thread** (`Realtime.hpp`: every 10 ms, 1 ms of CPU, done within 5 ms). It must not lock, allocate or do I/O while working (entry 11).
+- **Head drop, not tail drop, for live audio.** `trimPlayback` skips the oldest waiting audio from the consumer side, and only on the playback queue: trimming the mic or echo-reference queue alone would misalign the echo canceller's inputs. It's measured in `CallSimulator` but not used by the app yet (entry 8).
+- **C++17 for now.** Moving to C++20 is planned and checked as safe with the prebuilt WebRTC library (see "What to try next" in DISCOVERIES.md).
+- **Measure the whole call before optimising a part.** Processing uses about 1% of the 10 ms budget; delay comes from waiting and from WebRTC's internal 20 ms (entries 6 and 7).
+
 ## Layout
 
 ```
-Sources/AudioProcessingCpp/   C++: AudioBridge, AEC3, Sender/Receiver, Endpoint
+Sources/AudioProcessingCpp/   C++: AudioBridge (queues, worker, AEC3), Sender/Receiver, Endpoint, Realtime
 Sources/WalkieCore/           WalkieSession (AVAudioEngine + Network)
 Sources/Walkie/               Mac CLI
 Apps/WalkieiOS/               iPhone app (SwiftUI, links WalkieCore)
+Benchmarks/                   simulated call, plus timing of the C++ core and Swift->C++ calls (see its README)
 tools/                        offline AEC experiments
 ```
 
@@ -58,6 +82,18 @@ Allow incoming connections if macOS asks.
 
 **iPhone app:** open `Apps/WalkieiOS/WalkieiOS.xcodeproj`, Team = Personal Team, run on a **physical** iPhone (the iOS WebRTC lib is device arm64, not Simulator). First launch: Settings → General → VPN & Device Management → Trust. Rebuild the app from Xcode after `WalkieCore` changes; `swift run` is Mac only.
 
+## Test and measure
+
+```bash
+swift run AudioProcessingTests                    # correctness tests
+swift run --sanitize=thread AudioProcessingTests  # the same, checking for data races
+swift run -c release CallSimulator                # a simulated call: delay, glitches, packet timing
+swift run -c release CoreBenchmarks               # speed of each C++ layer per frame
+swift run -c release BoundaryBenchmarks           # cost of calling the C++ from Swift
+```
+
+Benchmarks/README.md explains what each one measures and how to read the output. Run benchmarks and the simulator in release builds, and at least three times before trusting a change.
+
 ## Processing
 
 On send: HPF, AEC3, WebRTC NS (`kHigh`), AGC, limiter. That NS is stationary hiss/fan, not café isolation.
@@ -80,3 +116,4 @@ Apple Voice Processing / Voice Isolation was tried and reverted. VPIO is a duple
 
 - Discovery (Bonjour is reserved in Info.plist as `_walkie._udp`) should only construct `Endpoint(host, port)` and pass it into `Network`. Send/recv/AEC stay the same.
 - Loud-room voice isolation: neural NS on `output` after AEC, or Apple VP with AEC3 off.
+- Latency work, in priority order, is listed under "What to try next" in DISCOVERIES.md. Next up: send straight from the worker instead of the 1 ms send `Timer`.

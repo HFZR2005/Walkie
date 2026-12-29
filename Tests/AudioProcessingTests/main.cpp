@@ -1,6 +1,7 @@
 #include "AudioProcessing.hpp"
 #include "Endpoint.hpp"
 #include "Network.hpp"
+#include "Realtime.hpp"
 #include "Receiver.hpp"
 #include "RingBuffer.hpp"
 #include "Sender.hpp"
@@ -9,6 +10,7 @@
 #include "serialise.h"
 
 #include <algorithm>
+#include <atomic>
 #include <arpa/inet.h>
 #include <chrono>
 #include <cmath>
@@ -17,6 +19,10 @@
 #include <cstring>
 #include <future>
 #include <iostream>
+#include <mach/mach.h>
+#include <mach/mach_time.h>
+#include <mach/thread_policy.h>
+#include <pthread.h>
 #include <memory>
 #include <netinet/in.h>
 #include <string>
@@ -542,6 +548,188 @@ void testNetworkKeepsBridgeAlive() {
   CHECK(received == frame);
 }
 
+// MARK: Head drop: throwing away the oldest audio
+
+void testRingBufferDiscardOldestKeepsNewest() {
+  RingBuffer<int16_t, 16> buffer;
+  for (int16_t i = 0; i < 10; ++i) {
+    CHECK(buffer.push(i));
+  }
+  CHECK_EQ(buffer.discardOldest(6), 6u);
+  CHECK_EQ(buffer.size(), 4u);
+
+  int16_t out = -1;
+  for (int16_t expected = 6; expected < 10; ++expected) {
+    CHECK(buffer.pop(out));
+    CHECK_EQ(out, expected); // the newest four, still in order
+  }
+  // Asking for more than is there throws away only what's there.
+  CHECK(buffer.push(42));
+  CHECK_EQ(buffer.discardOldest(100), 1u);
+  CHECK_EQ(buffer.size(), 0u);
+  CHECK(buffer.pop(out) == false);
+}
+
+void testRingBufferDiscardOldestAcrossWrap() {
+  // Move the indices near the end of the array first, so the discard has to
+  // wrap around to the start.
+  RingBuffer<int16_t, 8> buffer;
+  int16_t out = 0;
+  for (int16_t i = 0; i < 6; ++i) {
+    CHECK(buffer.push(i));
+    CHECK(buffer.pop(out));
+  }
+  for (int16_t i = 0; i < 6; ++i) {
+    CHECK(buffer.push(static_cast<int16_t>(100 + i)));
+  }
+  CHECK_EQ(buffer.discardOldest(4), 4u);
+  CHECK(buffer.pop(out));
+  CHECK_EQ(out, 104);
+  CHECK(buffer.pop(out));
+  CHECK_EQ(out, 105);
+  CHECK(buffer.pop(out) == false);
+}
+
+void testTrimPlaybackKeepsNewestAndCounts() {
+  AudioBridge bridge;
+  const auto samples = ramp(3 * kSamplesPerFrame);
+  CHECK_EQ(bridge.pushPlayback(samples.data(), static_cast<int>(samples.size())),
+           3 * kSamplesPerFrame);
+
+  // Under the limit: nothing happens.
+  CHECK_EQ(bridge.trimPlayback(4 * kSamplesPerFrame), 0);
+  CHECK_EQ(bridge.skippedPlayback(), 0u);
+
+  // Over it: the two oldest frames go, the newest frame stays.
+  CHECK_EQ(bridge.trimPlayback(kSamplesPerFrame), 2 * kSamplesPerFrame);
+  CHECK_EQ(bridge.queuedPlayback(), kSamplesPerFrame);
+  CHECK_EQ(bridge.skippedPlayback(), static_cast<uint64_t>(2 * kSamplesPerFrame));
+  CHECK_EQ(bridge.droppedPlayback(), 0u); // skipping isn't "queue was full"
+
+  int16_t sample = 0;
+  for (int i = 0; i < kSamplesPerFrame; ++i) {
+    CHECK(bridge.popPlayback(sample));
+    CHECK_EQ(sample, samples[static_cast<size_t>(2 * kSamplesPerFrame + i)]);
+  }
+}
+
+void testTrimPlaybackWhileReceiving() {
+  // The real situation: one thread keeps pushing (the receiver) while another
+  // trims and pops (the speaker). Every sample popped must be one that was
+  // pushed, and they must come out in order, with gaps only where trimming
+  // skipped ahead. Run it under ThreadSanitizer to check for races too.
+  AudioBridge bridge;
+  constexpr int kFrames = 20000;
+  std::atomic<bool> done{false};
+
+  std::thread receiver([&] {
+    std::vector<int16_t> frame(kSamplesPerFrame);
+    int16_t next = 0;
+    for (int f = 0; f < kFrames; ++f) {
+      for (auto &s : frame) {
+        s = next++; // counts up and wraps; order is checked modulo 2^16
+      }
+      while (bridge.pushPlayback(frame.data(), kSamplesPerFrame) == 0) {
+        std::this_thread::yield();
+      }
+    }
+    done.store(true);
+  });
+
+  bool inOrder = true;
+  bool popped = false;
+  uint16_t last = 0;
+  while (!done.load() || bridge.queuedPlayback() > 0) {
+    bridge.trimPlayback(2 * kSamplesPerFrame);
+    int16_t sample = 0;
+    if (bridge.popPlayback(sample)) {
+      const uint16_t value = static_cast<uint16_t>(sample);
+      if (popped && static_cast<uint16_t>(value - last) == 0) {
+        inOrder = false; // a repeat means the queue gave back old data
+      }
+      if (popped && static_cast<uint16_t>(value - last) >= 0x8000u) {
+        inOrder = false; // went backwards
+      }
+      last = value;
+      popped = true;
+    }
+  }
+  receiver.join();
+  CHECK(inOrder);
+  CHECK(popped);
+  CHECK_EQ(bridge.queuedPlayback(), 0);
+}
+
+// MARK: Worker wakes when audio arrives
+
+void testWorkerWakesWhenAudioArrives() {
+  // The worker sleeps until a push rings its doorbell, with a 20 ms safety
+  // net. If pushes stopped ringing, frames would still be processed, but only
+  // when the safety net fired. So check the typical time is well under that.
+  // (The median, not the worst, so a busy machine doesn't make it flaky.)
+  AudioBridge bridge;
+  bridge.setPassthrough(true);
+  bridge.start();
+  const auto frame = ramp(kSamplesPerFrame);
+  std::vector<double> waitedMs;
+
+  for (int trial = 0; trial < 21; ++trial) {
+    // Let the worker go back to sleep first.
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    const auto pushedAt = std::chrono::steady_clock::now();
+    CHECK(pushNear(bridge, frame));
+    CHECK(pushFar(bridge, frame));
+    while (bridge.queuedOutput() < kSamplesPerFrame &&
+           std::chrono::steady_clock::now() - pushedAt < std::chrono::milliseconds(100)) {
+      std::this_thread::yield();
+    }
+    waitedMs.push_back(std::chrono::duration<double, std::milli>(
+                           std::chrono::steady_clock::now() - pushedAt)
+                           .count());
+    CHECK(popAll(bridge) == frame);
+  }
+  bridge.stop();
+
+  std::sort(waitedMs.begin(), waitedMs.end());
+  const double median = waitedMs[waitedMs.size() / 2];
+  if (median >= 5.0) {
+    std::cerr << "  median wait " << median << " ms\n";
+  }
+  CHECK(median < 5.0);
+}
+
+// MARK: Real-time threads
+
+void testThreadBecomesRealtime() {
+  // Ask for real-time on a fresh thread, then ask the system what it gave us.
+  // A thread that isn't real-time reports `get_default` = true.
+  bool granted = false;
+  bool isDefault = true;
+  uint32_t periodNs = 0;
+
+  std::thread worker([&] {
+    granted = makeThisThreadRealtime(10, 1, 5);
+    thread_time_constraint_policy_data_t policy{};
+    mach_msg_type_number_t count = THREAD_TIME_CONSTRAINT_POLICY_COUNT;
+    boolean_t getDefault = FALSE;
+    thread_policy_get(pthread_mach_thread_np(pthread_self()),
+                      THREAD_TIME_CONSTRAINT_POLICY,
+                      reinterpret_cast<thread_policy_t>(&policy), &count,
+                      &getDefault);
+    isDefault = getDefault;
+    mach_timebase_info_data_t timebase;
+    mach_timebase_info(&timebase);
+    periodNs = static_cast<uint32_t>(uint64_t{policy.period} * timebase.numer /
+                                     timebase.denom);
+  });
+  worker.join();
+
+  CHECK(granted);
+  CHECK(!isDefault);
+  // 10 ms, allowing for rounding when converting to clock ticks and back.
+  CHECK(periodNs > 9'990'000 && periodNs < 10'010'000);
+}
+
 } // namespace
 
 int main() {
@@ -571,6 +759,15 @@ int main() {
   run("receiver_can_restart", testReceiverCanRestart);
   run("setup_errors_are_returned", testSetupErrorsAreReturned);
   run("network_keeps_bridge_alive", testNetworkKeepsBridgeAlive);
+  run("ring_buffer_discard_oldest_keeps_newest",
+      testRingBufferDiscardOldestKeepsNewest);
+  run("ring_buffer_discard_oldest_across_wrap",
+      testRingBufferDiscardOldestAcrossWrap);
+  run("trim_playback_keeps_newest_and_counts",
+      testTrimPlaybackKeepsNewestAndCounts);
+  run("trim_playback_while_receiving", testTrimPlaybackWhileReceiving);
+  run("worker_wakes_when_audio_arrives", testWorkerWakesWhenAudioArrives);
+  run("thread_becomes_realtime", testThreadBecomesRealtime);
 
   if (g_failures == 0) {
     std::cout << "All tests passed.\n";

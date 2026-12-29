@@ -152,11 +152,147 @@ We added 10 tests, making 19 in total. The new ones cover full queues, starting 
 
 Passing tests don't prove that the tests can catch bugs. So, in a separate copy of the code, we broke nine parts of the fixes, one at a time. **The tests caught all nine.** This is called **mutation testing**. We didn't do this for the reference bug, because using a bad reference doesn't always cause a visible error.
 
+## 6. A new benchmark setup, and what it showed
+
+*28 December 2026. Measured on one thread.*
+
+The benchmarks moved to `Benchmarks/` (see its README). `CoreBenchmarks` times the C++ code with no Swift involved. `BoundaryBenchmarks` makes the same calls from Swift, so the difference between them is the cost of calling from Swift. Both use the same small harness and the same clock. Google's `swift-benchmark` was dropped because it was archived in 2022.
+
+Writing it showed three things:
+
+- **The first benchmark in a program looked slow for no reason.** Warm-up was 1,000 runs. For a 0.3 µs benchmark, that is 0.3 ms, too short for the CPU to reach full speed. The raw ring buffer looked slower than `AudioBridge`, which does the same work plus more. Warm-up now lasts at least 0.2 s, and the results agree between runs.
+- **Fake audio made WebRTC look faster.** With the old repeated ramp, WebRTC took 55 µs (p50) and 64 µs (p99). With changing audio that has an echo in it, it took 78 µs and 130 µs, in the same harness, in two runs each. That's still only about 1.3% of the 10 ms budget.
+- **Calling from Swift costs almost nothing.** The same push or pop of one frame took about 0.04 to 0.08 µs longer from Swift, which is one or two steps of the 41 ns clock. That includes `popPlayback`, which the app calls 160 times per frame. Swift calls the C++ functions directly.
+
+**What we learned:** a benchmark's warm-up and its input can change the answer as much as the code can. When optimising, measure the C++ core directly. WebRTC is over 99% of its time.
+
+## 7. The simulated call: where the delay comes from
+
+*28 December 2026. Measured with `CallSimulator` (see Benchmarks/README.md). It covers the C++ only: no audio hardware, no Swift layer, and a fake network on localhost.*
+
+**On a perfect network, A's mic to B's speaker took 30 ms.**
+
+- **10 ms is the tick.** The fake sound card adds a frame, and B's speaker takes it out at the next tick, 10 ms later.
+- **20 ms is inside WebRTC.** With `--webrtc off` the delay was 10 ms. Pushing frames straight through `AudioBridge` with no threads or network gave exactly 0 ms with WebRTC off and 20 ms with it on. So WebRTC, with our settings, holds audio back by 20 ms. We don't know yet which part does it. Turning parts off one at a time would tell us.
+
+**One late frame adds 10 ms for the rest of the call.** This was predicted in entry 4, and now we've seen it. In two of three 60-second runs on a perfect network, one or two frames arrived late. B played silence, then played the late frame afterwards instead of skipping it. The delay went from 30 ms to 40 ms and stayed there. The network was perfect and the simulator's own clock was never more than 0.07 ms late. So the late frame came from our own threads: the processing worker and the sender each sleep 1 ms at a time, and the receiver is an ordinary thread.
+
+**A wobbly network causes constant glitches.** With 0-20 ms of random network delay and 1% loss, B's speaker was missing audio in 810 of about 5,900 frames. Only 49 packets were lost. Another 775 arrived after a later packet, and the receiver throws those away. A **jitter buffer** (a short wait so packets can be put back in order) would trade a little delay for far fewer glitches.
+
+**Not explained yet:** in that run, A's mic queue once held 90 ms of audio. That means A's processing thread didn't run for about 90 ms.
+
+**A mistake worth remembering:** the first version gave B's mic markers too, at the same moments as A's. They would have travelled back to A as "echo", and A's echo canceller could have removed some of A's markers. Test signals going both ways should be different.
+
+## 8. Head drop on the playback queue
+
+*28 December 2026. Measured with `CallSimulator --playback-max`. The app doesn't use it yet.*
+
+`AudioBridge::trimPlayback(max)` throws away the oldest waiting audio so that at most `max` samples are left. The speaker side calls it just before playing each frame. It has to be the speaker side: dropping the oldest means moving the queue's read position, which only the reading thread may do in a queue without locks.
+
+The limit counts the frame that's about to be played. So 10 ms means "no slack", and 20 ms allows one extra frame (10 ms) to wait.
+
+**Perfect network, three 60-second runs each:**
+
+| Limit | Runs where delay built up | Delay at end | Audio skipped |
+|---|---|---|---|
+| none | 1 of 3 | 30 or 40 ms | 0 |
+| 10 ms | 0 of 3 | always 30 ms | 0-30 ms per run |
+| 20 ms | 2 of 3 | 30 or 40 ms | 0 |
+
+A 10 ms limit stopped the build-up. A 20 ms limit allows exactly one frame of build-up, which is what happened.
+
+**Network with 0-20 ms random delay, one 60-second run each:**
+
+| Limit | Glitch frames | Audio skipped | Markers found |
+|---|---|---|---|
+| none | 742 | 0 | 52 of 58 |
+| 10 ms | 1,917 | 11.75 s | 38 of 58 |
+| 20 ms | 927 | 1.75 s | 51 of 58 |
+| 30 ms | 760 | 0 | 54 of 58 |
+| 40 ms | 752 | 0 | 55 of 58 |
+
+On a wobbly network, a tight limit makes things much worse: it throws away audio that arrived a little early and then runs out. The ~750 glitches that remain with no limit aren't caused by build-up. They come from packets that arrive out of order, which the receiver throws away. Head drop can't fix those; a jitter buffer that puts packets back in order could.
+
+**What we learned:** head drop fixes delay that builds up from the occasional late frame, but the right limit depends on how wobbly the network is. Too tight trades delay for lots of skipped audio. This is the trade-off a jitter buffer manages by changing its target as conditions change. The uniform 0-20 ms jitter used here is harsher than most home Wi-Fi, so real numbers should come from measuring a real network.
+
+## 9. Our own threads sometimes take 26 ms to send a frame
+
+*28 December 2026. Measured with the packet timing in `CallSimulator`, on a perfect network.*
+
+The fake network now records when every packet arrives and leaves, so we can see how long after its tick each packet left A. On a perfect network, in two 30-second runs:
+
+| | p50 | p99 | max |
+|---|---|---|---|
+| Run 1 | 1.86 ms | 3.14 ms | 9.87 ms |
+| Run 2 | 1.93 ms | 6.40 ms | 26.06 ms |
+
+Typically a frame leaves about 2 ms after its tick, which matches the processing worker and the sender each sleeping in 1 ms steps. But sometimes it takes over 10 ms, so the frame misses B's next tick. That is what causes the delay build-up in entries 7 and 8, with no network problem at all. In run 2, 0.5% of packets took longer than 10 ms.
+
+**Next:** wake the processing and sending threads when there's work, instead of having them sleep 1 ms at a time and check. Then compare `left A` p99 and max before and after.
+
+## 10. Waking the worker when audio arrives
+
+*28 December 2026. Measured with `CallSimulator`, perfect network, three 60-second calls before and after.*
+
+The processing worker used to poll: process anything ready, and if there was nothing, sleep 1 ms and check again. Now each `pushNearEnd` / `pushFarEnd` rings a "doorbell" (a `dispatch_semaphore`), and the worker sleeps until it's rung, with a 20 ms safety net. It's a semaphore, not a condition variable, because the mic callback runs on the sound card's real-time thread and must never wait for a lock. A semaphore counts its rings, so a ring that comes before the worker starts waiting isn't lost.
+
+`left A`, in ms after the tick that made the frame:
+
+| | p50 | p99 | max | Delay built up |
+|---|---|---|---|---|
+| Before (polling) | 1.83-1.86 | 3.07-3.31 | 12.8-25.3 | 3 of 3 runs (to 40, 40, 60 ms) |
+| After (doorbell) | 1.16-1.18 | 2.01-2.11 | 12.4-15.9 | 3 of 3 runs (to 40 ms each) |
+
+Typical and p99 times dropped by about 0.7 and 1.1 ms. The worst case got a bit better but is still over 10 ms, so a frame still misses its slot about once a minute.
+
+**What this tells us:** polling wasn't the whole story. The remaining ~1.2 ms is mostly the simulator's 1 ms send loop, which still polls like the app's 1 ms `Timer`. The rare 12-16 ms delays are most likely the worker or the sender being woken late because they're ordinary-priority threads: a semaphore says *when* to wake, but macOS still decides how soon an ordinary thread actually runs. We can't yet tell which of the two it is.
+
+A new test, `worker_wakes_when_audio_arrives`, checks the typical wake-up is under 5 ms. With the ringing removed it fails, at 21 ms, which is the safety net.
+
+**Next:** make the worker a real-time thread, then send straight from the worker instead of from a 1 ms timer. Measure after each.
+
+## 11. Making the worker a real-time thread
+
+*29 December 2026. Measured with `CallSimulator`, perfect network, three 60-second calls, compared with entry 10.*
+
+The worker now calls `makeThisThreadRealtime(10, 1, 5)` (in `Realtime.hpp`) when it starts: every 10 ms, about 1 ms of CPU, done within 5 ms. The simulator's fake sound card uses the same function.
+
+| | `left A` p50 | p99 | max | Delay built up |
+|---|---|---|---|---|
+| Polling (entry 10) | 1.83-1.86 | 3.07-3.31 | 12.8-25.3 | 3 of 3 runs |
+| Doorbell (entry 10) | 1.16-1.18 | 2.01-2.11 | 12.4-15.9 | 3 of 3 runs |
+| Doorbell + real-time worker | 1.19-1.25 | 2.02-2.21 | 6.6-11.0 | 1 of 3 runs |
+
+The worst case roughly halved, and only one run in three had a frame miss its slot. p50 and p99 didn't change. That's expected: the typical ~1.2 ms is the 1 ms send loop, not the worker.
+
+**Where the remaining late frame waits.** Each tick records how much audio is waiting before processing (A mic queue) and after processing but before sending (A output queue):
+
+| | A mic max | A output max |
+|---|---|---|
+| Polling | 10, 10, 20 ms | 10, 0, 0 ms |
+| Doorbell | 0, 10, 0 ms | 0, 10, 10 ms |
+| Doorbell + real-time worker | **0, 0, 0 ms** | 10, 0, 0 ms |
+
+With the real-time worker, audio was never left waiting to be processed at a tick. The one late frame was processed but not yet sent. So the remaining delay is in the send loop, which is still an ordinary thread polling every 1 ms. In the app, that's a `Timer` on the main thread, which is likely worse. These are snapshots once per tick, so this is evidence rather than proof.
+
+**Next:** send straight from the worker after processing, and remove the 1 ms send loop.
+
 ## What to try next
 
-1. Repeat the WebRTC benchmark with the old and new layouts to investigate the slow frames.
-2. Record the queue sizes and lost-sample counts during a call.
-3. Copy a whole frame into the queue, then update the index once. Each side would update its index once per frame instead of 160 times. This may make the queue faster, but we haven't tested it. Queue operations already take little time, so it may not noticeably reduce the delay in a call.
+- **Move to C++20** (decided 28 December 2026 to do later). Then replace the worker's `dispatch_semaphore` (marked `TODO(C++20)` in `AudioProcessing.cpp`) with `std::counting_semaphore`, or `std::atomic::wait` / `notify`. To switch: in `Package.swift`, replace the `-std=c++17` flags with `cxxLanguageStandard: .cxx20`; in the iPhone Xcode project, set `CLANG_CXX_LANGUAGE_STANDARD` to C++20 (4 places). The prebuilt WebRTC library can stay C++17: its Abseil settings (`absl/base/options.h`) only switch `any`, `optional`, `string_view` and `variant`, which are the same in C++17 and C++20. Check by building, running the tests, the benchmarks and the simulated call, and building the iPhone app.
+
+In order of priority (updated 29 December 2026). Measure each change with three `CallSimulator` runs before and after.
+
+1. **Send straight from the worker** after processing, and remove the 1 ms send loop (the app's main-thread `Timer`). Entry 11 points to it as the remaining cause of late frames. Likely design: `Network` gives the worker a "frame ready" callback, rather than a second doorbell.
+2. **Find which part of WebRTC holds the 20 ms** (entry 7). Make the processing settings in the `AudioBridge` constructor settable, add a `--disable` option to `CallSimulator`, turn parts off one at a time, then confirm with only that part on.
+3. **Use head drop in the app** (entry 8). Rename the limit to "extra delay allowed" (0 ms = keep only the frame about to play), and call `trimPlayback` from `WalkieSession` before each playback frame. Start at 0 ms for a calm LAN.
+4. **A jitter buffer that reorders packets** and sets its target from measured arrival jitter (entries 7 and 8). Most glitches on a wobbly network are out-of-order packets that the receiver drops, not lost ones.
+5. **Measure the Swift layer** ("level 2"): let `WalkieSession` take a fake mic and speaker, so its 3 pre-queued silent frames and 10 ms playback `Timer` are measured too.
+6. **Measure real calls** ("level 3"): log queue sizes and packet timing to CSV, and measure true mouth-to-ear delay with a third microphone.
+7. **Save results and compare automatically** against a baseline, instead of by eye.
+8. **Explain the 90 ms stall** seen once in A's mic queue (entry 7).
+9. Repeat the WebRTC benchmark with the old and new ring-buffer layouts to investigate the slow frames in entry 2.
+10. Copy a whole frame into a queue, then update the index once, instead of 160 times. Untested. Queue operations are already under 1% of processing time, so this is unlikely to change delay in a call.
 
 
 

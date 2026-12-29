@@ -13,9 +13,6 @@ let package = Package(
         .library(name: "WalkieCore", targets: ["WalkieCore"]),
         .executable(name: "Walkie", targets: ["Walkie"]),
     ],
-    dependencies: [
-        .package(url: "https://github.com/google/swift-benchmark", from: "0.1.0")
-    ],
     targets: [
         .target(
             name: "AudioProcessingCpp",
@@ -70,18 +67,35 @@ let package = Package(
                 .linkedFramework("CoreFoundation")
             ]
         ),
+        // Benchmarks: see Benchmarks/README.md. Run with -c release.
         .executableTarget(
-            name: "AudioProcessingBenchmarks",
-            dependencies: [
-                "AudioProcessingCpp",
-                .product(name: "Benchmark", package: "swift-benchmark")
-            ],
-            path: "Tests/AudioProcessingBenchmarks",
+            name: "CoreBenchmarks",
+            dependencies: ["AudioProcessingCpp"],
+            path: "Benchmarks/Core",
             cxxSettings: [
                 .unsafeFlags(["-std=c++17"])
             ],
+            linkerSettings: [
+                .linkedFramework("CoreFoundation")
+            ]
+        ),
+        .executableTarget(
+            name: "BoundaryBenchmarks",
+            dependencies: ["AudioProcessingCpp"],
+            path: "Benchmarks/Boundary",
             swiftSettings: [
                 .interoperabilityMode(.Cxx)
+            ],
+            linkerSettings: [
+                .linkedFramework("CoreFoundation")
+            ]
+        ),
+        .executableTarget(
+            name: "CallSimulator",
+            dependencies: ["AudioProcessingCpp"],
+            path: "Benchmarks/Call",
+            cxxSettings: [
+                .unsafeFlags(["-std=c++17"])
             ],
             linkerSettings: [
                 .linkedFramework("CoreFoundation")

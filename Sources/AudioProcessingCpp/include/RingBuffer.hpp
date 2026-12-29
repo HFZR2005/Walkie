@@ -39,6 +39,22 @@ public:
     return true;
   }
 
+  // Throws away up to `count` of the oldest elements and returns how many it
+  // threw away. This is "head drop": the newest elements are kept.
+  //
+  // Only the consumer (the thread that calls pop) may call this. The queue
+  // works without locks because only the producer ever moves `head` and only
+  // the consumer ever moves `tail`. Dropping the oldest means moving `tail`,
+  // so if the producer did it, two threads would be moving `tail` at once.
+  size_t discardOldest(size_t count) {
+    size_t t = tail.load(std::memory_order_relaxed);
+    size_t h = head.load(std::memory_order_acquire);
+    size_t available = (h - t) & (N - 1);
+    size_t n = count < available ? count : available;
+    tail.store((t + n) & (N - 1), std::memory_order_release);
+    return n;
+  }
+
   size_t size() {
     size_t h = head.load(std::memory_order_acquire);
     size_t t = tail.load(std::memory_order_acquire);

@@ -90,3 +90,6 @@ tools/eval/.venv/
 
 # Editor
 .vscode/
+
+# Simulated call results (Benchmarks/Call)
+call-results/
